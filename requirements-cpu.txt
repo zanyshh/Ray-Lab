@@ -1,0 +1,4 @@
+numpy>=1.24
+numba>=0.59
+PySide6>=6.6
+onnxruntime>=1.21,<2
