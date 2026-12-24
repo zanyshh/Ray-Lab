@@ -180,6 +180,12 @@ class NeuralDenoiser:
         self._last_guide = None
         self._guide_encoded = None
         self._packed = None
+        self._packed_guide = None
+        self._binding = None
+        self._gpu_in = None
+        self._gpu_out = None
+        self._binding_key = None
+        self._binding_failed = False
 
     def _session_options(self):
         o = self.ort.SessionOptions()
@@ -223,6 +229,9 @@ class NeuralDenoiser:
             raise RuntimeError("CUDA provider did not initialize")
         s.disable_fallback()
         self.session,self.dtype = s,dtype
+        self._binding_key = None
+        self._binding_failed = False
+        self._binding = self._gpu_in = self._gpu_out = None
         self.backend=f"CNN · ONNX CUDA {precision}"
         self.detail="CUDAExecutionProvider initialized; CNN inference on NVIDIA GPU."
 
@@ -271,7 +280,8 @@ class NeuralDenoiser:
         self._try_cpu(reason)
 
     def _input(self, image, guide, samples):
-        if guide is not self._last_guide:
+        new_guide = guide is not self._last_guide
+        if new_guide:
             self._last_guide = guide
             self._guide_encoded = encode_guide(guide)
         h,w = image.shape[:2]
@@ -279,20 +289,53 @@ class NeuralDenoiser:
         if (self._packed is None or self._packed.shape != shape
                 or self._packed.dtype != np.dtype(self.dtype)):
             self._packed = np.empty(shape,dtype=self.dtype)
+            new_guide=True
         self._packed[0,:3] = np.moveaxis(image,-1,0)
-        self._packed[0,3:9] = self._guide_encoded
-        self._packed[0,9] = math.log2(max(1,int(samples)))/9
+        if new_guide:
+            self._packed[0,3:9] = self._guide_encoded
+        if isinstance(samples,np.ndarray):
+            self._packed[0,9]=np.log2(np.maximum(samples,1).astype(np.float32))/F(9)
+        else:
+            self._packed[0,9] = math.log2(max(1,int(samples)))/9
         return self._packed
 
+    def _run_bound(self,packed):
+        # Persistent device input/output OrtValues, one H2D and one D2H per
+        # inference. If this ORT build cannot bind, use its standard run path.
+        if not self.backend.startswith("CNN · ONNX CUDA") or self._binding_failed:
+            return self.session.run(["denoised"],{"input":packed})[0]
+        key=(tuple(packed.shape),packed.dtype.str)
+        try:
+            if self._binding_key!=key:
+                device=int(self._cuda_options["device_id"])
+                self._gpu_in=self.ort.OrtValue.ortvalue_from_shape_and_type(packed.shape,packed.dtype,"cuda",device)
+                self._gpu_out=self.ort.OrtValue.ortvalue_from_shape_and_type((1,3,*packed.shape[2:]),packed.dtype,"cuda",device)
+                self._binding=self.session.io_binding()
+                self._binding.bind_ortvalue_input("input",self._gpu_in)
+                self._binding.bind_ortvalue_output("denoised",self._gpu_out)
+                self._binding_key=key
+            self._gpu_in.update_inplace(packed)
+            self._binding.synchronize_inputs()
+            self.session.run_with_iobinding(self._binding)
+            self._binding.synchronize_outputs()
+            return self._gpu_out.numpy()
+        except Exception as exc:
+            self._binding_failed=True
+            self._binding=self._gpu_in=self._gpu_out=None
+            self._binding_key=None
+            self.detail += " I/O binding unavailable; standard CUDA copy path."
+            return self.session.run(["denoised"],{"input":packed})[0]
+
     def _cnn(self, image, guide, samples):
-        result = self.session.run(["denoised"],{"input":self._input(image,guide,samples)})[0]
+        result = self._run_bound(self._input(image,guide,samples))
         if self.backend.startswith("CNN · ONNX CUDA") and "CUDAExecutionProvider" not in self.session.get_providers():
             raise RuntimeError("CUDA execution provider disappeared")
         out = np.moveaxis(result[0],0,-1).astype(np.float32,copy=False)
         if not np.isfinite(out).all():
             raise ValueError("CNN returned non-finite output")
-        # Training included 1–32 spp. Taper rather than over-filter already
-        # converged high-sample detail outside that training range.
+        if isinstance(samples,np.ndarray):
+            strength=np.minimum(F(1),np.sqrt(F(32)/np.maximum(samples,1).astype(np.float32)))[...,None]
+            return image+(out-image)*strength
         strength = min(1.0, math.sqrt(32.0/max(1,samples)))
         if strength < 1.0:
             out = image+(out-image)*F(strength)
@@ -330,7 +373,8 @@ class NeuralDenoiser:
         # Preserve a working renderer if users omit the optional ONNX packages
         # or weights. Cap this fallback worker's Numba thread mask.
         set_num_threads(max(1,min(2,get_num_threads())))
-        return cpu_fallback_denoise(image,guide,samples)
+        count=max(1,int(np.mean(samples))) if isinstance(samples,np.ndarray) else samples
+        return cpu_fallback_denoise(image,guide,count)
 
 
 class AsyncDenoiser:
@@ -342,13 +386,20 @@ class AsyncDenoiser:
         self._pending = None
         self._stopping = False
         self._thread = None
+        self._inflight = False
+        self.dropped = 0
 
-    def submit(self, image, guides, samples, revision, epoch):
+    def idle(self):
+        with self._condition:
+            return self._pending is None and not self._inflight
+
+    def submit(self, image, guides, samples, revision, epoch, sample_map=None):
         with self._condition:
             if self._stopping:
                 return
             # Images/guide buffers are immutable snapshots from the CPU renderer.
-            self._pending = (image,guides,samples,revision,epoch)
+            if self._pending is not None: self.dropped += 1
+            self._pending = (image,guides,samples,revision,epoch,sample_map)
             if self._thread is None:
                 self._thread = threading.Thread(target=self._run,
                     name="RayLab-CNN-inference",daemon=True)
@@ -378,11 +429,12 @@ class AsyncDenoiser:
                     self._condition.wait()
                 if self._stopping:
                     return
-                image,guides,samples,revision,epoch = self._pending
+                image,guides,samples,revision,epoch,sample_map = self._pending
                 self._pending = None
+                self._inflight=True
             started = time.perf_counter()
             try:
-                output = engine.infer(image,guides,samples)
+                output = engine.infer(image,guides,sample_map if sample_map is not None else samples)
                 # ONNX returns the denoised image to host memory. Pack RGB8
                 # once here to avoid adding conversion work to the ray tracer.
                 rgb = np.ascontiguousarray(np.clip(output*F(255)+F(.5),0,255).astype(np.uint8))
@@ -397,6 +449,10 @@ class AsyncDenoiser:
                     stopping = self._stopping
                 if not stopping:
                     self.on_error(f"{type(exc).__name__}: {exc}",epoch)
+            finally:
+                with self._condition:
+                    self._inflight=False
+                    self._condition.notify_all()
 
 
 def main():

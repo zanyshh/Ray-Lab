@@ -1,4 +1,4 @@
-"""RayLab CPU — optimized FP32 BVH progressive CPU path tracer.
+"""RayLab V5 — adaptive FP32 BVH CPU path tracer with asynchronous CUDA CNN.
 
 Install (Windows RTX): py -m pip install -r requirements-gpu.txt
 Run:                py raylab_cpu_fixed.py
@@ -13,6 +13,8 @@ The two ONNX model files must accompany this script; no network inference.
 """
 
 import math
+import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -20,6 +22,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from numba import njit, prange
+from performance_monitor import PerformanceMonitor, DynamicResolution, density_heatmap, PRESETS
 try:
     from neural_denoiser import AsyncDenoiser, NeuralDenoiser, cpu_fallback_denoise
 except ModuleNotFoundError as exc:
@@ -27,11 +30,11 @@ except ModuleNotFoundError as exc:
         raise SystemExit("RayLab requires neural_denoiser.py beside this script. Extract the complete RayLab ZIP first.") from exc
     raise
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QIcon, QImage, QPainter, QPalette, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QThread, QTimer, Signal, QProcess
+from PySide6.QtGui import QColor, QCursor, QIcon, QImage, QPainter, QPalette, QPixmap, QKeySequence, QShortcut, QFont
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox,
-    QFormLayout, QGroupBox, QHBoxLayout, QLabel, QListWidget, QMainWindow,
+    QFormLayout, QGroupBox, QHBoxLayout, QLabel, QListWidget, QMainWindow, QFileDialog, QMessageBox,
     QPushButton, QScrollArea, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -335,7 +338,9 @@ def trace_scalar(ox,oy,oz,dx,dy,dz,types,pos,sizes,colors,roughness,emission,
     tr,tg,tb=ONE,ONE,ONE
     specular=True
     nlights=len(light_indices)
+    path_rays=0; shadow_rays=0
     for bounce in range(depth):
+        path_rays+=1
         t,i,nx,ny,nz=intersect_bvh(ox,oy,oz,dx,dy,dz,types,pos,sizes,bounds,nodes,order,planes,cs)
         if i<0:
             if not cornell:
@@ -367,6 +372,7 @@ def trace_scalar(ox,oy,oz,dx,dy,dz,types,pos,sizes,colors,roughness,emission,
                 sc=nx*vx+ny*vy+nz*vz
                 lc=-(lnx*vx+lny*vy+lnz*vz)
                 if sc>ZERO and lc>ZERO:
+                    shadow_rays+=1
                     _,blocker,_,_,_=intersect_bvh(ox,oy,oz,vx,vy,vz,types,pos,sizes,
                                          bounds,nodes,order,planes,cs,distance-SHADOW_OFFSET,True)
                     if blocker<0:
@@ -387,7 +393,7 @@ def trace_scalar(ox,oy,oz,dx,dy,dz,types,pos,sizes,colors,roughness,emission,
             keep=min(F(.95),max(F(.05),tr,tg,tb))
             if rand32()>=keep: break
             inv=ONE/keep;tr*=inv;tg*=inv;tb*=inv
-    return rr,rg,rb
+    return rr,rg,rb,path_rays,shadow_rays
 
 
 def trace(ro,rd,types,positions,sizes,rotations,colors,roughness,emission,
@@ -399,7 +405,7 @@ def trace(ro,rd,types,positions,sizes,rotations,colors,roughness,emission,
                         np.asarray(types,np.int32),p,s,np.asarray(colors,np.float32),
                         np.asarray(roughness,np.float32),np.asarray(emission,np.float32),
                         np.asarray(light_indices,np.int32),cornell,*tree,depth)
-    return np.asarray(result,np.float32)
+    return np.asarray(result[:3],np.float32)
 
 
 @njit(cache=True, parallel=True, nogil=True, fastmath=True)
@@ -421,9 +427,77 @@ def render_accumulate(output,width,height,eye,forward,right,up,fov,types,positio
             dx,dy,dz=norm3(forward[0]+u*right[0]+v*up[0],
                            forward[1]+u*right[1]+v*up[1],
                            forward[2]+u*right[2]+v*up[2])
-            r,g,b=trace_scalar(ox,oy,oz,dx,dy,dz,types,positions,sizes,colors,roughness,
+            r,g,b,_,_=trace_scalar(ox,oy,oz,dx,dy,dz,types,positions,sizes,colors,roughness,
                              emission,light_indices,cornell,bounds,nodes,order,planes,cs,depth)
             output[y,x,0]+=r;output[y,x,1]+=g;output[y,x,2]+=b
+
+
+# ----------------- variance-based adaptive sample allocation ----------------
+@njit(cache=True, parallel=True, nogil=True, fastmath=True)
+def adaptive_pass(output,counts,mean,m2,active,adaptive,min_spp,relative,absolute,
+                  seed,pass_index,width,height,eye,forward,right,up,fov,types,
+                  positions,sizes,rotations,colors,roughness,emission,light_indices,
+                  cornell,bounds,nodes,order,planes,cs,depth):
+    """One pass over active pixels. Welford luminance variance; 95% SE heuristic.
+    Seed each scanline/pass independently for repeatable CPU experiments.
+    """
+    scale=math.tan(F(fov)*F(math.pi/360))
+    sx=TWO*scale/F(height); sy=sx
+    half_aspect=scale*F(width)/F(height)
+    ox,oy,oz=eye[0],eye[1],eye[2]
+    primary=0; path_total=0; shadow_total=0; remaining=0
+    for y in prange(height):
+        # Deterministic independent row streams, regardless of thread scheduling.
+        np.random.seed(np.uint32((np.uint64(seed)+np.uint64(pass_index)*np.uint64(0x9E3779B9)+np.uint64(y)*np.uint64(0x85EBCA6B)) & np.uint64(0xFFFFFFFF)))
+        fy=F(y)
+        for x in range(width):
+            if adaptive and not active[y,x]:
+                continue
+            u=(F(x)+rand32())*sx-half_aspect
+            v=scale-(fy+rand32())*sy
+            dx,dy,dz=norm3(forward[0]+u*right[0]+v*up[0],
+                          forward[1]+u*right[1]+v*up[1],
+                          forward[2]+u*right[2]+v*up[2])
+            r,g,b,pr,sr=trace_scalar(ox,oy,oz,dx,dy,dz,types,positions,sizes,colors,
+                             roughness,emission,light_indices,cornell,bounds,nodes,order,planes,cs,depth)
+            output[y,x,0]+=r;output[y,x,1]+=g;output[y,x,2]+=b
+            n=counts[y,x]+1;counts[y,x]=n
+            primary+=1;path_total+=pr;shadow_total+=sr
+            if adaptive:
+                # Linear-radiance luminance. Stable online sample variance.
+                lum=F(.2126)*r+F(.7152)*g+F(.0722)*b
+                delta=lum-mean[y,x];mean[y,x]+=delta/F(n)
+                m2[y,x]+=delta*(lum-mean[y,x])
+                # Check every two samples. Minimum budget avoids early
+                # termination; even this heuristic can miss rare light events.
+                if n>=min_spp and n>1 and n%2==0:
+                    se=math.sqrt(max(ZERO,m2[y,x])/F(n-1)/F(n))
+                    if F(1.96)*se<=absolute+relative*abs(mean[y,x]):
+                        active[y,x]=False
+                if active[y,x]: remaining+=1
+            else:
+                remaining+=1
+    return primary,path_total,shadow_total,remaining
+
+
+def sampling_buffers(width,height):
+    return (np.zeros((height,width,3),np.float32),
+            np.zeros((height,width),np.int32),
+            np.zeros((height,width),np.float32),
+            np.zeros((height,width),np.float32),
+            np.ones((height,width),np.bool_))
+
+
+@njit(cache=True,parallel=True,nogil=True,fastmath=True)
+def display_adaptive(output,counts):
+    h,w=counts.shape
+    out=np.empty((h,w,3),np.float32)
+    for y in prange(h):
+        for x in range(w):
+            inv=ONE/F(max(1,counts[y,x]))
+            for k in range(3):
+                out[y,x,k]=srgb_scalar(output[y,x,k]*inv)
+    return out
 
 
 def render_pass(width,height,*args):
@@ -611,6 +685,7 @@ class Camera:
 class RenderWorker(QThread):
     # Backend text is actual runtime state, never a hardcoded GPU claim.
     frame_ready = Signal(object, int, int, float, str, str, int)
+    stats_ready = Signal(object)
     render_error = Signal(str)
     denoise_error = Signal(str, int)
 
@@ -622,6 +697,8 @@ class RenderWorker(QThread):
         self.denoise_enabled = False
         self.denoise_dirty = False
         self.denoise_epoch = 0
+        self.paused = False
+        self.busy = False
         self._async = AsyncDenoiser(self._denoised_frame, self._denoise_failed)
 
     def submit(self, request):
@@ -665,68 +742,84 @@ class RenderWorker(QThread):
             self.condition.notify_all()
         self._async.stop()
 
+    def set_paused(self,value):
+        with self.condition:
+            self.paused=bool(value)
+            if value:self._async.cancel_pending()
+            self.condition.notify_all()
+
+    def is_idle(self):
+        with self.condition:
+            return not self.busy and self._async.idle()
+
     def run(self):
-        active = None
-        accumulation = None
-        guides = None
-        samples = 0
+        active=None;buffers=None;guides=None;passes=0;finished=False
+        total_primary=total_path=total_shadow=0;total_ms=0.0;remaining=0
         try:
             while True:
                 with self.condition:
-                    while (self.pending is None
-                           and (active is None or samples >= active["target"])
-                           and not (active is not None and accumulation is not None and self.denoise_dirty)
-                           and not self.stopping):
+                    self.busy=False
+                    while (not self.stopping and (self.paused or
+                           (self.pending is None and (active is None or finished)
+                            and not (buffers is not None and self.denoise_dirty)))):
                         self.condition.wait()
-                    if self.stopping:
-                        return
+                    if self.stopping:return
                     if self.pending is not None:
-                        active, self.pending = self.pending, None
-                        accumulation, guides = None, None
-                        samples = 0
-                    enabled = self.denoise_enabled
-                    dirty = self.denoise_dirty
-                    epoch = self.denoise_epoch
-                    self.denoise_dirty = False
-                t0 = time.perf_counter()
-                # Display-only toggles never clear FP32 ray accumulation.
-                if accumulation is None or (samples < active["target"] and not dirty):
-                    if accumulation is None:
-                        width,height=active["args"][:2]
-                        accumulation=np.zeros((height,width,3),np.float32)
-                    render_accumulate(accumulation,*active["args"])
-                    samples += 1
-                if not dirty and samples>2 and samples<active["target"]:
-                    cadence=4 if enabled else 2
-                    if samples%cadence!=0:
-                        continue
-                display = display_float(accumulation,samples)
+                        active,self.pending=self.pending,None
+                        buffers=guides=None;passes=0;finished=False
+                        total_primary=total_path=total_shadow=0;total_ms=0.0
+                    enabled=self.denoise_enabled;dirty=self.denoise_dirty
+                    epoch=self.denoise_epoch;self.denoise_dirty=False
+                    self.busy=True
+                t0=time.perf_counter()
+                adaptive=active.get("adaptive",False)
+                target=active["target"]
+                width,height=active["args"][:2]
+                if buffers is None:
+                    buffers=sampling_buffers(width,height);remaining=width*height
+                output,counts,mean,m2,mask=buffers
+                pass_ms=0.0;primary=path=shadow=0
+                if passes==0 or (not finished and not dirty):
+                    st=time.perf_counter()
+                    primary,path,shadow,remaining=adaptive_pass(*buffers,adaptive,
+                        min(target,active.get("min_spp",8)),F(active.get("relative",.08)),
+                        F(active.get("absolute",.015)),active.get("seed",4050),passes,*active["args"])
+                    pass_ms=(time.perf_counter()-st)*1000
+                    total_primary+=primary;total_path+=path;total_shadow+=shadow;total_ms+=pass_ms
+                    passes+=1
+                    finished=passes>=target or (adaptive and remaining==0)
+                if not dirty and not finished and passes>2 and passes%(4 if enabled else 2)!=0:
+                    continue
+                display=display_adaptive(output,counts)
                 revision=active["revision"]
+                snapshot=counts.copy()
+                stats=dict(revision=revision,passes=passes,target=target,adaptive=adaptive,
+                    width=width,height=height,counts=snapshot,avg_spp=total_primary/(width*height),
+                    min_spp=int(snapshot.min()),max_spp=int(snapshot.max()),primary_samples=total_primary,
+                    path_rays=total_path,shadow_rays=total_shadow,pass_ms=pass_ms,render_ms=total_ms,
+                    pass_rays=path+shadow,rays_per_sec=(total_path+total_shadow)*1000/max(.001,total_ms),
+                    converged=1-remaining/(width*height) if adaptive else 0.0,finished=finished,
+                    saved_fraction=1-total_primary/(width*height*target) if finished else None,
+                    preview=active.get("preview",False),dropped=self._async.dropped)
+                self.stats_ready.emit(stats)
                 if enabled:
-                    # Immediate raw first frame while the CNN initializes or
-                    # works, then denoised frames from a latest-only GPU queue.
-                    if samples==1 or dirty:
-                        rgb=float_to_rgb(display)
-                        self.frame_ready.emit(rgb,revision,samples,
+                    if passes==1 or dirty:
+                        self.frame_ready.emit(float_to_rgb(display),revision,passes,
                             (time.perf_counter()-t0)*1000,"CNN pending",
                             "CPU rendering continues during asynchronous inference.",epoch)
                     try:
-                        if guides is None:
-                            guides=guide_pass(*active["args"])
+                        if guides is None:guides=guide_pass(*active["args"])
                         with self.condition:
-                            if (self.denoise_enabled and epoch==self.denoise_epoch
-                                and not self.stopping
-                                and (self.pending is None or self.pending["revision"]<=revision)):
-                                self._async.submit(display,guides,samples,revision,epoch)
-                    except Exception as exc:
-                        self._denoise_failed(f"{type(exc).__name__}: {exc}",epoch)
+                            if (self.denoise_enabled and epoch==self.denoise_epoch and not self.paused
+                                and not self.stopping and (self.pending is None or self.pending["revision"]<=revision)):
+                                self._async.submit(display,guides,passes,revision,epoch,snapshot if adaptive else None)
+                    except Exception as exc:self._denoise_failed(f"{type(exc).__name__}: {exc}",epoch)
                 else:
-                    rgb=float_to_rgb(display)
-                    self.frame_ready.emit(rgb,revision,samples,
+                    self.frame_ready.emit(float_to_rgb(display),revision,passes,
                         (time.perf_counter()-t0)*1000,"Raw","",epoch)
-        except Exception as exc:
-            self.render_error.emit(f"{type(exc).__name__}: {exc}")
+        except Exception as exc:self.render_error.emit(f"{type(exc).__name__}: {exc}")
         finally:
+            with self.condition:self.busy=False
             self._async.close()
 
 
@@ -845,6 +938,9 @@ class Viewport(QWidget):
         self.keys = set()
         self.captured = False
         self.frame = QPixmap()
+        self.overlay_enabled = True
+        self.overlay_lines = []
+        self.frame_history = []
         self.last_pos = QPoint()
         self.ignore_warp = False
         self.setToolTip("Click to focus. RMB toggles mouse look; Esc releases it.")
@@ -869,6 +965,26 @@ class Viewport(QWidget):
             painter.setPen(QColor("#ffffff"))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
                              "Preparing CPU renderer…")
+        if self.overlay_enabled and self.overlay_lines:
+            painter.setFont(QFont("Consolas",10))
+            panel_width=min(340,self.width()-12)
+            line_height=17
+            panel_height=14+line_height*len(self.overlay_lines)+39
+            painter.fillRect(QRect(6,6,panel_width,panel_height),QColor(0,0,0,225))
+            for i,line in enumerate(self.overlay_lines):
+                painter.setPen(QColor("#8df4a0" if i==0 else "#ffffff"))
+                painter.drawText(14,23+i*line_height,line)
+            y0=6+panel_height-28
+            painter.setPen(QColor("#444444"))
+            painter.drawLine(14,y0+22,panel_width-4,y0+22)
+            hist=self.frame_history[-60:]
+            if len(hist)>1:
+                hi=max(35.,max(hist))
+                painter.setPen(QColor("#76e895"))
+                for j in range(1,len(hist)):
+                    x0=14+int((j-1)*(panel_width-18)/max(1,len(hist)-1))
+                    x1=14+int(j*(panel_width-18)/max(1,len(hist)-1))
+                    painter.drawLine(x0,y0+22-int(22*hist[j-1]/hi),x1,y0+22-int(22*hist[j]/hi))
         painter.end()
 
     def resizeEvent(self, event):
@@ -957,7 +1073,7 @@ class Viewport(QWidget):
 class RayLab(QMainWindow):
     def __init__(self, start_renderer=True):
         super().__init__()
-        self.setWindowTitle("RayLab CPU")
+        self.setWindowTitle("RayLab V5 · CPU Ray Tracing")
         self.resize(1280, 820)
         self.camera = Camera()
         self.shapes = initial_shapes()
@@ -971,8 +1087,19 @@ class RayLab(QMainWindow):
         self.last_submit = 0.0
         self.last_tick = time.perf_counter()
         self.updating_editor = False
+        self._applying_preset=False
+        self.monitor=PerformanceMonitor()
+        self.drs=DynamicResolution()
+        self.latest_stats=None
+        self.latest_rgb=None
+        self.latest_rgb_revision=-1
+        self.latest_cnn_ms=None
+        self.latest_cnn_time=0.0
+        self.benchmark_running=False
+        self.benchmark_process=None
         self.worker = RenderWorker(self)
         self.worker.frame_ready.connect(self.on_frame)
+        self.worker.stats_ready.connect(self.on_stats)
         self.worker.render_error.connect(self.on_error)
         self.worker.denoise_error.connect(self.on_denoise_error)
         self.worker_started = start_renderer
@@ -984,7 +1111,7 @@ class RayLab(QMainWindow):
         layout.setSpacing(12)
 
         left = QVBoxLayout()
-        self.title = QLabel("RayLab CPU")
+        self.title = QLabel("RayLab V5")
         self.title.setStyleSheet("font-size: 20px; font-weight: 600;")
         left.addWidget(self.title)
         self.viewport = Viewport()
@@ -992,7 +1119,7 @@ class RayLab(QMainWindow):
         self.status = QLabel("Initializing CPU renderer (first run compiles kernels)…")
         self.status.setWordWrap(True)
         left.addWidget(self.status)
-        controls = QLabel("WASD  Move    •    Shift  Sprint    •    Space/Ctrl  Rise/descend    •    RMB  Mouse look    •    Esc  Release")
+        controls = QLabel("WASD Move  •  Shift Sprint  •  RMB Mouse look  •  F1 Stats  •  F3 Heatmap  •  F4 CNN  •  F5 Benchmark")
         controls.setWordWrap(True)
         left.addWidget(controls)
         layout.addLayout(left, 1)
@@ -1024,6 +1151,17 @@ class RayLab(QMainWindow):
         self.backend_label.setWordWrap(True)
         self.backend_label.setStyleSheet("color: #bbbbbb; font-size: 11px;")
         scene_layout.addWidget(self.backend_label)
+        self.overlay_toggle=QCheckBox("Performance overlay (F1)")
+        self.overlay_toggle.setChecked(True)
+        self.overlay_toggle.toggled.connect(self.overlay_changed)
+        scene_layout.addWidget(self.overlay_toggle)
+        self.heatmap_toggle=QCheckBox("Sample density heatmap (F3)")
+        self.heatmap_toggle.toggled.connect(self.heatmap_changed)
+        scene_layout.addWidget(self.heatmap_toggle)
+        self.heatmap_label=QLabel("")
+        self.heatmap_label.setWordWrap(True)
+        self.heatmap_label.setVisible(False)
+        scene_layout.addWidget(self.heatmap_label)
         reset = QPushButton("Reset camera")
         reset.clicked.connect(self.reset_camera)
         scene_layout.addWidget(reset)
@@ -1108,6 +1246,9 @@ class RayLab(QMainWindow):
 
         render_box = QGroupBox("CPU rendering")
         render_form = QFormLayout(render_box)
+        self.preset=QComboBox()
+        self.preset.addItems(["Custom",*PRESETS.keys()])
+        render_form.addRow("Preset",self.preset)
         self.quality = QComboBox()
         self.quality.addItems(["Fast (240 px)", "Balanced (384 px)", "High (640 px)", "Ultra (960 px)"])
         self.quality.setCurrentIndex(1)
@@ -1117,13 +1258,44 @@ class RayLab(QMainWindow):
         self.samples.setRange(1, 512)
         self.samples.setValue(32)
         self.samples.valueChanged.connect(self.render_settings_changed)
-        render_form.addRow("Samples / pixel", self.samples)
+        render_form.addRow("Maximum SPP", self.samples)
         self.depth = QSpinBox()
         self.depth.setRange(1, 12)
         self.depth.setValue(4)
         self.depth.valueChanged.connect(self.render_settings_changed)
         render_form.addRow("Ray bounces", self.depth)
+        self.adaptive_toggle=QCheckBox("Variance-based sampling")
+        self.adaptive_toggle.setChecked(True)
+        self.adaptive_toggle.toggled.connect(self.render_settings_changed)
+        render_form.addRow(self.adaptive_toggle)
+        self.min_spp=QSpinBox();self.min_spp.setRange(2,64);self.min_spp.setValue(8)
+        self.min_spp.valueChanged.connect(self.render_settings_changed)
+        render_form.addRow("Minimum SPP",self.min_spp)
+        self.relative_error=QDoubleSpinBox();self.relative_error.setRange(.01,.50)
+        self.relative_error.setDecimals(2);self.relative_error.setSingleStep(.01);self.relative_error.setValue(.08)
+        self.relative_error.valueChanged.connect(self.render_settings_changed)
+        render_form.addRow("Relative error",self.relative_error)
+        self.absolute_error=QDoubleSpinBox();self.absolute_error.setRange(.001,.2)
+        self.absolute_error.setDecimals(3);self.absolute_error.setSingleStep(.005);self.absolute_error.setValue(.015)
+        self.absolute_error.valueChanged.connect(self.render_settings_changed)
+        render_form.addRow("Absolute error",self.absolute_error)
+        self.dynamic_toggle=QCheckBox("Dynamic moving resolution")
+        self.dynamic_toggle.setChecked(True)
+        self.dynamic_toggle.toggled.connect(self.render_settings_changed)
+        render_form.addRow(self.dynamic_toggle)
+        self.target_fps=QComboBox();self.target_fps.addItems(["30","60","120"])
+        self.target_fps.currentIndexChanged.connect(self.render_settings_changed)
+        render_form.addRow("Target FPS",self.target_fps)
+        self.preset.currentTextChanged.connect(self.apply_preset)
         side.addWidget(render_box)
+        research=QGroupBox("Research benchmark")
+        research_layout=QVBoxLayout(research)
+        self.benchmark_button=QPushButton("Run benchmark → CSV (F5)")
+        self.benchmark_button.clicked.connect(self.run_benchmark)
+        research_layout.addWidget(self.benchmark_button)
+        self.benchmark_label=QLabel("Fixed scenes · seeded sampling · PSNR / SSIM")
+        self.benchmark_label.setWordWrap(True);research_layout.addWidget(self.benchmark_label)
+        side.addWidget(research)
         side.addStretch(1)
 
         self.viewport.camera_look.connect(self.look_camera)
@@ -1141,6 +1313,12 @@ class RayLab(QMainWindow):
             self.worker.start()
             self.timer.start(16)
             QTimer.singleShot(50, self.invalidate_scene)
+        self.perf_timer=QTimer(self);self.perf_timer.timeout.connect(self.refresh_overlay)
+        self.perf_timer.start(500)
+        self.shortcuts=[]
+        for key,fn in [("F1",self.overlay_toggle.click),("F3",self.heatmap_toggle.click),
+                       ("F4",self.denoise_toggle.click),("F5",self.run_benchmark)]:
+            shortcut=QShortcut(QKeySequence(key),self);shortcut.activated.connect(fn);self.shortcuts.append(shortcut)
         QTimer.singleShot(0, self.viewport.setFocus)
 
     def showEvent(self, event):
@@ -1154,7 +1332,7 @@ class RayLab(QMainWindow):
                 self.viewport.release_capture()
 
     def resize_preview(self):
-        if hasattr(self, "resize_timer"):
+        if hasattr(self, "resize_timer") and not self.benchmark_running:
             self.resize_timer.start(150)
 
     def populate_objects(self, selected=0):
@@ -1259,16 +1437,130 @@ class RayLab(QMainWindow):
         self.viewport.setFocus()
 
     def render_settings_changed(self, *args):
+        if self._applying_preset:return
+        if hasattr(self,"preset"):
+            self.preset.blockSignals(True);self.preset.setCurrentIndex(0);self.preset.blockSignals(False)
         self.invalidate_scene()
 
+    def apply_preset(self,name):
+        if name not in PRESETS:return
+        self._applying_preset=True
+        q,spp,bounces,adaptive,dynamic,fps=PRESETS[name]
+        self.quality.setCurrentIndex(q);self.samples.setValue(spp);self.depth.setValue(bounces)
+        self.adaptive_toggle.setChecked(adaptive);self.dynamic_toggle.setChecked(dynamic)
+        self.target_fps.setCurrentText(str(fps));self.denoise_toggle.setChecked(True)
+        self._applying_preset=False
+        self.drs.reset([240,384,640,960][q])
+        self.invalidate_scene()
+
+    def overlay_changed(self,enabled):
+        self.viewport.overlay_enabled=enabled
+        self.viewport.update()
+
+    def heatmap_changed(self,enabled):
+        self.heatmap_label.setVisible(enabled)
+        if enabled and self.latest_stats is not None:
+            st=self.latest_stats
+            self.viewport.set_frame(density_heatmap(st["counts"],st["target"]))
+        elif not enabled and self.latest_rgb is not None:
+            self.viewport.set_frame(self.latest_rgb)
+        self.viewport.update()
+
+    def on_stats(self,st):
+        if st["revision"]<self.minimum_frame_revision or (self.latest_stats and st["revision"]<self.latest_stats["revision"]):
+            return
+        self.latest_stats=st
+        if st["preview"] and self.dynamic_toggle.isChecked():
+            cap=[240,384,640,960][self.quality.currentIndex()]
+            gpu=self.latest_cnn_ms if self.denoise_toggle.isChecked() and time.perf_counter()-self.latest_cnn_time<1 else 0
+            self.drs.observe(max(st["pass_ms"],gpu or 0),int(self.target_fps.currentText()),cap)
+        if self.heatmap_toggle.isChecked():
+            self.viewport.set_frame(density_heatmap(st["counts"],st["target"]))
+            self.monitor.frame()
+            self.heatmap_label.setText(f"Blue: 0 · Red: {st['target']} spp  |  min {st['min_spp']} / max {st['max_spp']}")
+        self.refresh_overlay(poll=False)
+
+    def refresh_overlay(self,poll=True):
+        if poll:self.monitor.poll()
+        fps,dt,hist=self.monitor.values()
+        st=self.latest_stats or {}
+        n=lambda v: "—" if v is None else f"{v:.1f}"
+        cpu=n(self.monitor.cpu);gpu=n(self.monitor.gpu)
+        vram="—" if self.monitor.vram is None else f"{self.monitor.vram[0]/1024:.2f}/{self.monitor.vram[1]/1024:.1f} GB"
+        avg=st.get("avg_spp",0);conv=st.get("converged",0)*100
+        saved=st.get("saved_fraction")
+        saved_str="pending" if saved is None else f"{saved*100:.1f}%"
+        self.viewport.overlay_lines=[
+            f"{fps:5.1f} image FPS  |  {n(dt)} ms",
+            f"CPU pass {n(st.get('pass_ms'))} ms  CNN {n(self.latest_cnn_ms)} ms",
+            f"Traversal {st.get('rays_per_sec',0)/1e6:.2f} M rays/s",
+            f"SPP avg {avg:.1f} / {st.get('target',0)}   conv {conv:.0f}%",
+            f"Primary samples saved: {saved_str}",
+            f"CPU {cpu}%   GPU {gpu}%",
+            f"RAM {n(self.monitor.rss)} MB  VRAM {vram}",
+            f"{st.get('width',0)}×{st.get('height',0)}  {'Adaptive' if st.get('adaptive') else 'Uniform'}",
+        ]
+        self.viewport.frame_history=hist
+        if self.viewport.overlay_enabled:self.viewport.update()
+
+    def run_benchmark(self):
+        if self.benchmark_running:return
+        path,_=QFileDialog.getSaveFileName(self,"Export reproducible benchmark","raylab_benchmark.csv","CSV (*.csv)")
+        if not path:return
+        if not path.lower().endswith(".csv"):path+=".csv"
+        self.benchmark_running=True
+        self.viewport.release_capture();self.timer.stop();self.resize_timer.stop()
+        self.worker.set_paused(True)
+        self.benchmark_button.setEnabled(False)
+        self.benchmark_label.setText("Waiting for renderer to become idle…")
+        self._benchmark_path=path
+        self._benchmark_wait()
+
+    def _benchmark_wait(self):
+        if not self.benchmark_running:return
+        if not self.worker.is_idle():
+            QTimer.singleShot(100,self._benchmark_wait);return
+        proc=QProcess(self);self.benchmark_process=proc
+        proc.setProgram(sys.executable)
+        proc.setArguments([str(Path(__file__).resolve().with_name("benchmark.py")),"--output",self._benchmark_path,
+                           "--width","192","--height","128","--spp","32","--reference-spp","128","--repeats","1"])
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._benchmark_progress)
+        proc.finished.connect(self._benchmark_done)
+        proc.errorOccurred.connect(self._benchmark_error)
+        self.benchmark_label.setText("Benchmark running (renderer paused)…")
+        proc.start()
+
+    def _benchmark_progress(self):
+        if self.benchmark_process:
+            chunk=bytes(self.benchmark_process.readAllStandardOutput()).decode("utf-8","replace").strip()
+            if chunk:self.benchmark_label.setText(chunk.splitlines()[-1][-180:])
+
+    def _benchmark_done(self,code,status):
+        if not self.benchmark_running:return
+        self.benchmark_label.setText(f"CSV saved: {self._benchmark_path}" if code==0 else f"Benchmark failed (exit {code}). Try benchmark.py in terminal.")
+        self._benchmark_resume()
+
+    def _benchmark_error(self,error):
+        if self.benchmark_running:
+            self.benchmark_label.setText("Benchmark could not start. Run benchmark.py in terminal.")
+            self._benchmark_resume()
+
+    def _benchmark_resume(self):
+        self.benchmark_running=False;self.benchmark_button.setEnabled(True)
+        self.worker.set_paused(False)
+        if self.worker_started:self.timer.start(16);self.invalidate_scene()
+
+
     def submit_render(self, preview=False, invalidate=False):
-        if not self.worker_started:
+        if not self.worker_started or self.benchmark_running:
             return
         self.revision += 1
         if invalidate:
             self.minimum_frame_revision = self.revision
         aspect = max(0.5, min(3.5, self.viewport.width()/max(self.viewport.height(), 1)))
-        width = 160 if preview else [240, 384, 640, 960][self.quality.currentIndex()]
+        cap=[240,384,640,960][self.quality.currentIndex()]
+        width=(min(cap,self.drs.width) if self.dynamic_toggle.isChecked() else min(160,cap)) if preview else cap
         height = max(64, int(round(width/aspect)))
         if height > 960:
             height = 960
@@ -1280,7 +1572,10 @@ class RayLab(QMainWindow):
                 F(self.camera.fov), *self.scene_cache,
                 min(2, self.depth.value()) if preview else self.depth.value())
         self.worker.submit(dict(revision=self.revision, args=args,
-                                target=1 if preview else self.samples.value()))
+                                target=1 if preview else self.samples.value(),preview=preview,
+                                adaptive=self.adaptive_toggle.isChecked() and not preview,
+                                min_spp=self.min_spp.value(),relative=self.relative_error.value(),
+                                absolute=self.absolute_error.value(),seed=4050))
         self.last_submit = time.perf_counter()
 
     def invalidate_scene(self):
@@ -1299,8 +1594,9 @@ class RayLab(QMainWindow):
         self.last_input = now
         if not self.moving:
             self.moving = True
+            self.drs.reset([240,384,640,960][self.quality.currentIndex()])
             self.submit_render(preview=True, invalidate=True)
-        elif now - self.last_submit >= 0.065:
+        elif now - self.last_submit >= (1.0/int(self.target_fps.currentText()) if self.dynamic_toggle.isChecked() else .065):
             self.submit_render(preview=True)
 
     def tick(self):
@@ -1321,6 +1617,7 @@ class RayLab(QMainWindow):
 
     def denoise_changed(self, enabled):
         self.worker.set_denoise(enabled)
+        if not enabled:self.latest_cnn_ms=None
         self.backend_label.setText("ONNX Runtime · CUDA preferred" if enabled else "Off · raw render")
         self.backend_label.setToolTip("")
 
@@ -1330,10 +1627,18 @@ class RayLab(QMainWindow):
         if revision < self.minimum_frame_revision or revision < self.displayed_revision:
             return
         self.displayed_revision = revision
-        self.viewport.set_frame(rgb)
+        self.latest_rgb=rgb;self.latest_rgb_revision=revision
+        if not self.heatmap_toggle.isChecked():
+            self.viewport.set_frame(rgb);self.monitor.frame()
+        if backend not in ("Raw","CNN pending"):
+            self.latest_cnn_ms=ms;self.latest_cnn_time=time.perf_counter()
+        self.refresh_overlay(poll=False)
         mode = "Cornell box" if self.cornell else "Open scene"
         resolution = f"{rgb.shape[1]} × {rgb.shape[0]}"
-        count = "Moving preview" if self.moving else f"{samples}/{self.samples.value()} spp"
+        st=self.latest_stats
+        count = "Moving preview" if self.moving else (
+            f"{st['avg_spp']:.1f} avg spp / {st['target']} max" if st and st["revision"]==revision and st["passes"]==samples
+            else f"pass {samples}/{self.samples.value()}")
         self.backend_label.setText("Off · raw render" if backend=="Raw" else backend)
         self.backend_label.setToolTip(detail)
         time_label="ms/update" if backend in ("Raw","CNN pending") else "ms/inference"
@@ -1356,6 +1661,10 @@ class RayLab(QMainWindow):
         self.viewport.release_capture()
         self.timer.stop()
         self.resize_timer.stop()
+        self.perf_timer.stop();self.monitor.close()
+        self.benchmark_running=False
+        if self.benchmark_process and self.benchmark_process.state()!=QProcess.ProcessState.NotRunning:
+            self.benchmark_process.kill();self.benchmark_process.waitForFinished(2000)
         self.worker.stop()
         if self.worker_started:
             # A running Numba pass cannot be cancelled safely. Wait for that

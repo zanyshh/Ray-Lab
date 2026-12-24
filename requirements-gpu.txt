@@ -3,3 +3,7 @@ numba>=0.59
 PySide6>=6.6
 # Pin the CUDA 12 generation of ORT, with NVIDIA pip runtime dependencies.
 onnxruntime-gpu[cuda,cudnn]>=1.21,<1.27
+
+psutil>=5.9
+nvidia-ml-py>=12
+scikit-image>=0.23
