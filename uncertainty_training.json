@@ -1,0 +1,17 @@
+{
+  "train_scenes": 12,
+  "held_out_scenes": 4,
+  "width": 56,
+  "height": 40,
+  "reference_spp": 128,
+  "training_examples": 215040,
+  "test_examples": 71680,
+  "parameters": 1213,
+  "steps": 1600,
+  "held_out_mae": 0.010745925634265857,
+  "constant_mean_baseline_mae": 0.018668830394744873,
+  "held_out_correlation": 0.7042701293725728,
+  "target_mean": 0.017753276973962784,
+  "prediction_mean": 0.016853908530128636,
+  "export_max_abs_error": 2.3165826298909842e-08
+}

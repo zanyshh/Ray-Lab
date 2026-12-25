@@ -1,0 +1,3 @@
+# Install the CPU or GPU runtime requirements first.
+# Only needed to regenerate the learned error/sampling CNN.
+onnx>=1.16
